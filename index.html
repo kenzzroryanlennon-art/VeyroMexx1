@@ -2981,7 +2981,7 @@ $('loginForm').addEventListener('submit',async e=>{
 });
 
 function logout(){
-  setSess(null);$('passArea').hidden=true;
+  setSess(null);try{window.vmSignOut&&vmSignOut()}catch(e){}$('passArea').hidden=true;
   navigate('dashboard',document.querySelector('#bottomNav button[data-page="dashboard"]'));
   showAuth();
 }
@@ -2993,12 +2993,12 @@ function changeName(){
 }
 
 async function changePass(){
-  const k=getSess(),a=accounts(),u=a[k];if(!u)return;
+  const k=getSess(),u=accounts()[k];if(!u)return;
   const o=$('oldPass').value,n=$('newPass').value;
-  if(!(await checkPw(u,o)))return notify('Password lama salah');
   if(n.length<6)return notify('Password baru minimal 6 karakter');
-  u.salt=newSalt();u.hash=await hashPw(n,u.salt);delete u.password;
-  if(saveAccounts(a)){vmPush({salt:u.salt,hash:u.hash});$('oldPass').value='';$('newPass').value='';$('passArea').hidden=true;notify('Password berhasil diganti')}
+  const res=await vmChangePass(k,o,n);
+  if(res.err)return notify(res.err);
+  $('oldPass').value='';$('newPass').value='';$('passArea').hidden=true;notify('Password berhasil diganti');
 }
 
 $('photoInput').onchange=e=>{
@@ -3516,6 +3516,7 @@ if(!$('appView').hidden)refresh();
 <script>
 // GANTI dengan URL database Firebase kamu (tanpa "/" di akhir)
 window.VMT_DB_URL='https://veyromexx-default-rtdb.asia-southeast1.firebasedatabase.app';
+window.VMT_API_KEY='AIzaSyCVUwOMqiKhzGX4t0C9p1Y6kDWKUF6SYCg';
 </script>
 <script>
 /* ===== PENGHITUNG PENGGUNA (Firebase Realtime Database) ===== */
@@ -3594,14 +3595,15 @@ window.VMT_DB_URL='https://veyromexx-default-rtdb.asia-southeast1.firebasedataba
   try{uid=localStorage.getItem('veyromexx_device_id')}catch(e){}
   if(!uid)uid='d'+Date.now().toString(36)+Math.random().toString(36).slice(2,10);
 
-  const myName=()=>((el('dashName')||{}).textContent||'').trim().replace(/^-$/,'').slice(0,24)||'User-'+uid.slice(-4);
+  const myName=()=>(window.vmMyName&&vmMyName())||((el('dashName')||{}).textContent||'').trim().replace(/^-$/,'').slice(0,24)||'User-'+uid.slice(-4);
+  const myUid=()=>(window.vmAuthUid&&vmAuthUid())||uid;
 
   function render(){
     const bottom=list.scrollHeight-list.scrollTop-list.clientHeight<80;
     list.textContent='';
     Object.keys(msgs).sort().slice(-50).forEach(k=>{
       const m=msgs[k],d=document.createElement('div');
-      const up=String(m.uid||'').split('~');d.className='gc-msg'+(up[0]===uid?' me':'');
+      const up=String(m.uid||'').split('~');d.className='gc-msg'+(up[0]===myUid()?' me':'');
       const n=document.createElement('b'),t=document.createElement('span'),j=document.createElement('i');
       n.textContent=m.name;t.textContent=m.text;
       j.textContent=new Date(m.time).toLocaleTimeString('id-ID',{hour:'2-digit',minute:'2-digit'});
@@ -3642,7 +3644,8 @@ window.VMT_DB_URL='https://veyromexx-default-rtdb.asia-southeast1.firebasedataba
     lastSend=Date.now();
     input.value='';
     try{
-      const r=await fetch(`${DB}/chat.json`,{method:'POST',body:JSON.stringify({name:myName(),text:text.slice(0,500),uid:uid+'~'+(window.vmMyRole?vmMyRole():'member'),time:{'.sv':'timestamp'}})});
+      const tk=window.vmToken?await vmToken():null;if(!tk)throw new Error('login');
+      const r=await fetch(`${DB}/chat.json?auth=${encodeURIComponent(tk)}`,{method:'POST',body:JSON.stringify({name:myName(),text:text.slice(0,500),uid:myUid()+'~'+(window.vmMyRole?vmMyRole():'member'),time:{'.sv':'timestamp'}})});
       if(!r.ok)throw new Error(r.status);
       status('Terhubung sebagai '+myName());
     }catch(err){input.value=text;status('Pesan gagal terkirim')}
@@ -3840,12 +3843,60 @@ function setBadge(el,role){
   el.className=el.className.replace(/\brb-(member|vip|admin|immortal)\b/g,'').trim()+' rb-'+r;
 }
 
+/* ---------- Firebase Auth (REST API) ---------- */
+const AUTHK='vm_auth_v2';
+const emailOf=k=>String(k).trim().toLowerCase().replace(/\./g,'_')+'@veyromexx.app';
+const getAuth=()=>{try{return JSON.parse(localStorage.getItem(AUTHK)||'null')}catch(e){return null}};
+const setAuth=a=>{try{a?localStorage.setItem(AUTHK,JSON.stringify(a)):localStorage.removeItem(AUTHK)}catch(e){}};
+async function idp(action,body){
+  let r,j;
+  try{
+    r=await fetch('https://identitytoolkit.googleapis.com/v1/accounts:'+action+'?key='+encodeURIComponent(window.VMT_API_KEY||''),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    j=await r.json();
+  }catch(e){const x=new Error('NETWORK');x.code='NETWORK';throw x}
+  if(!r.ok){const m=String((j&&j.error&&j.error.message)||'');const x=new Error(m);x.code=m.split(' ')[0];throw x}
+  return j;
+}
+const mkAuth=j=>({idToken:j.idToken,refreshToken:j.refreshToken,uid:j.localId,exp:Date.now()+parseInt(j.expiresIn||'3600',10)*1000});
+const authErr=e=>{
+  const c=e&&e.code,m=String((e&&e.message)||'');
+  if(c==='NETWORK')return 'Tidak bisa terhubung ke server. Periksa internet.';
+  if(c==='EMAIL_NOT_FOUND'||c==='INVALID_PASSWORD'||c==='INVALID_LOGIN_CREDENTIALS')return 'Username atau password salah';
+  if(c==='EMAIL_EXISTS')return 'Username sudah digunakan';
+  if(c==='TOO_MANY_ATTEMPTS_TRY_LATER')return 'Terlalu banyak percobaan. Coba lagi nanti.';
+  if(c==='USER_DISABLED')return 'Akun dinonaktifkan.';
+  if(c==='OPERATION_NOT_ALLOWED')return 'Login Email/Password belum diaktifkan di Firebase.';
+  if(c==='WEAK_PASSWORD')return 'Password terlalu lemah (minimal 6 karakter)';
+  if(/API key/i.test(m))return 'API key Firebase salah. Periksa VMT_API_KEY di kode.';
+  return 'Gagal: '+(c||m||'tidak diketahui');
+};
+async function signIn(k,p){const a=mkAuth(await idp('signInWithPassword',{email:emailOf(k),password:p,returnSecureToken:true}));setAuth(a);return a}
+async function signUp(k,p,keep){const a=mkAuth(await idp('signUp',{email:emailOf(k),password:p,returnSecureToken:true}));if(keep)setAuth(a);return a}
+let refreshing=null;
+async function token(){
+  const a=getAuth();if(!a)return null;
+  if(Date.now()<a.exp-60000)return a.idToken;
+  if(refreshing)return refreshing;
+  refreshing=(async()=>{
+    try{
+      const r=await fetch('https://securetoken.googleapis.com/v1/token?key='+encodeURIComponent(window.VMT_API_KEY||''),{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'grant_type=refresh_token&refresh_token='+encodeURIComponent(a.refreshToken)});
+      const j=await r.json();
+      if(!r.ok){setAuth(null);const e=new Error('AUTH');e.status=401;throw e}
+      const n={idToken:j.id_token,refreshToken:j.refresh_token,uid:j.user_id,exp:Date.now()+parseInt(j.expires_in||'3600',10)*1000};
+      setAuth(n);return n.idToken;
+    }finally{refreshing=null}
+  })();
+  return refreshing;
+}
+
 async function db(method,path,body,ms,query){
   const base=window.VMT_DB_URL;
   if(!base)throw new Error('URL database belum diatur');
+  const tk=await token();
+  const qs=[query,tk?'auth='+encodeURIComponent(tk):''].filter(Boolean).join('&');
   const c=new AbortController(),t=setTimeout(()=>c.abort(),ms||9000);
   try{
-    const r=await fetch(base+'/'+path+'.json'+(query?'?'+query:''),{
+    const r=await fetch(base+'/'+path+'.json'+(qs?'?'+qs:''),{
       method,signal:c.signal,
       headers:body!==undefined?{'Content-Type':'application/json'}:undefined,
       body:body!==undefined?JSON.stringify(body):undefined
@@ -3855,7 +3906,7 @@ async function db(method,path,body,ms,query){
   }finally{clearTimeout(t)}
 }
 const dbErr=e=>(e&&(e.status===401||e.status===403))
-  ?'Server menolak. Buka Firebase > Realtime Database > Rules, izinkan path vm_users.'
+  ?'Akses ditolak server. Login ulang, atau periksa Rules Firebase.'
   :'Tidak bisa terhubung ke server. Periksa internet.';
 
 /* ---------- UI role (badge, profil, menu) ---------- */
@@ -3882,51 +3933,68 @@ function vmOpenMenu(){const u=me();if(u)applyRoleUI(u);$('vmMenu').hidden=false;
 window.vmCloseMenu=function(){$('vmMenu').hidden=true;$('vmMenuBack').hidden=true};
 
 /* ---------- Login / daftar pertama ---------- */
+const mkRec=(r,k,uid,loc)=>Object.assign({},loc||{},{username:r.username||k,display:r.display||r.username||k,role:r.role||'member',exp:r.exp||0,remote:true,uid,photo:(loc&&loc.photo)||''});
 window.vmLogin=async function(k,p){
-  const a=accounts(),loc=a[k];
-  let r,net=true;
-  try{r=await db('GET','vm_users/'+ukey(k),undefined,8000)}catch(e){net=false}
-  if(net){
-    if(r&&typeof r==='object'){
-      if(!r.hash||r.hash!==await hashPw(p,r.salt))return {err:'Username atau password salah'};
-      if(isExpired(r))return {err:'Akun sudah expired. Hubungi Admin atau Immortal.'};
-      return {acc:Object.assign({},loc||{},{username:r.username||k,display:r.display||r.username||k,salt:r.salt,hash:r.hash,role:r.role||'member',exp:r.exp||0,remote:true,photo:(loc&&loc.photo)||''})};
+  let a;
+  try{a=await signIn(k,p)}catch(e){return {err:authErr(e)}}
+  let r;
+  try{
+    r=await db('GET','vm_users/'+a.uid,undefined,8000);
+    if(r===null){
+      // pemilik yang pendaftarannya terputus di tengah jalan
+      const ow=await db('GET','vm_meta/owner',undefined,8000);
+      if(ow===a.uid){
+        r={username:k,display:k,role:'immortal',exp:0,created:Date.now(),by:'system'};
+        await db('PUT','vm_users/'+a.uid,r);
+      }
     }
-    if(loc&&loc.remote){delete a[k];saveAccounts(a);return {err:'Akun tidak ditemukan atau sudah dihapus.'}}
-    if(loc&&await checkPw(loc,p))return {acc:loc};
-    return {err:'Username atau password salah'};
-  }
-  if(loc&&await checkPw(loc,p)){
-    if(isExpired(loc))return {err:'Akun sudah expired.'};
-    return {acc:loc};
-  }
-  return {err:'Tidak bisa terhubung ke server. Periksa internet.'};
+  }catch(e){setAuth(null);return {err:dbErr(e)}}
+  if(!r||typeof r!=='object'){setAuth(null);return {err:'Akun tidak ditemukan atau sudah dihapus.'}}
+  if(isExpired(r)){setAuth(null);return {err:'Akun sudah expired. Hubungi Admin atau Immortal.'}}
+  return {acc:mkRec(r,k,a.uid,accounts()[k])};
 };
 
 window.vmCreateFirst=async function(username,pw){
   try{
-    const ex=await db('GET','vm_users',undefined,9000,'shallow=true');
-    if(ex&&Object.keys(ex).length)return {err:'Pendaftaran ditutup. Minta akun ke Admin atau Immortal.'};
-    const salt=newSalt(),hash=await hashPw(pw,salt);
-    const rec={username,display:username,salt,hash,role:'immortal',exp:0,created:Date.now(),by:'system'};
-    await db('PUT','vm_users/'+ukey(username),rec);
-    return {acc:Object.assign({},rec,{remote:true,photo:''})};
-  }catch(e){return {err:dbErr(e)}}
+    const ow=await db('GET','vm_meta/owner',undefined,9000);
+    if(ow)return {err:'Pendaftaran ditutup. Minta akun ke Admin atau Immortal.'};
+    const a=await signUp(username,pw,true);
+    try{await db('PUT','vm_meta/owner',a.uid)}
+    catch(e){setAuth(null);return {err:'Pendaftaran ditutup. Minta akun ke Admin atau Immortal.'}}
+    const rec={username,display:username,role:'immortal',exp:0,created:Date.now(),by:'system'};
+    await db('PUT','vm_users/'+a.uid,rec);
+    return {acc:Object.assign({},rec,{remote:true,uid:a.uid,photo:''})};
+  }catch(e){setAuth(null);return {err:e&&e.code?authErr(e):dbErr(e)}}
 };
 
 window.vmAuthInit=async function(){
   const rt=$('registerTab');if(!rt)return;
   rt.hidden=true;
   try{
-    const r=await db('GET','vm_users',undefined,6000,'shallow=true');
-    if(!r||!Object.keys(r).length)rt.hidden=false;
+    const r=await db('GET','vm_meta/owner',undefined,6000);
+    if(!r)rt.hidden=false;
   }catch(e){}
 };
 
 window.vmPush=function(patch){
-  const u=me();if(!u||!u.remote)return;
-  db('PATCH','vm_users/'+ukey(u.username),patch).catch(()=>notify('Perubahan belum tersinkron ke server'));
+  const u=me();if(!u||!u.remote||!u.uid)return;
+  db('PATCH','vm_users/'+u.uid,patch).catch(()=>notify('Perubahan belum tersinkron ke server'));
 };
+
+window.vmChangePass=async function(k,oldPw,newPw){
+  try{
+    const a=await signIn(k,oldPw);
+    setAuth(mkAuth(await idp('update',{idToken:a.idToken,password:newPw,returnSecureToken:true})));
+    return {};
+  }catch(e){
+    const c=e&&e.code;
+    return {err:(c==='INVALID_PASSWORD'||c==='INVALID_LOGIN_CREDENTIALS')?'Password lama salah':authErr(e)};
+  }
+};
+window.vmMyName=()=>{const u=me();return u?(u.display||u.username):''};
+window.vmAuthUid=()=>{const a=getAuth();return a&&a.uid};
+window.vmToken=token;
+window.vmSignOut=()=>setAuth(null);
 
 /* ---------- Cek akun berkala (expired / dihapus / role berubah) ---------- */
 function kick(msg,del){
@@ -3938,13 +4006,16 @@ function kick(msg,del){
 async function vmCheck(){
   const k=getSess();if(!k||$('appView').hidden)return;
   const a=accounts(),u=a[k];if(!u)return;
-  if(!u.remote){return}
+  if(!u.remote||!u.uid)return kick('Sistem login diperbarui. Silakan login ulang.',true);
   let r;
-  try{r=await db('GET','vm_users/'+ukey(k),undefined,8000)}
-  catch(e){if(isExpired(u))kick('Masa berlaku akun habis.');return}
+  try{r=await db('GET','vm_users/'+u.uid,undefined,8000)}
+  catch(e){
+    if(e&&(e.status===401||e.status===403))return kick('Sesi berakhir. Silakan login ulang.');
+    if(isExpired(u))kick('Masa berlaku akun habis.');return
+  }
   if(r===null)return kick('Akun sudah dihapus oleh Admin.',true);
   if(isExpired(r))return kick('Masa berlaku akun kamu sudah habis. Hubungi Admin.');
-  Object.assign(u,{role:r.role||'member',exp:r.exp||0,display:r.display||u.display,salt:r.salt,hash:r.hash});
+  Object.assign(u,{role:r.role||'member',exp:r.exp||0,display:r.display||u.display});
   saveAccounts(a);render();
 }
 window.vmCheck=vmCheck;
@@ -3996,13 +4067,14 @@ $('vmCreateForm').addEventListener('submit',async e=>{
   btn.disabled=true;
   try{
     const mine=me();
-    const cur=mine&&await db('GET','vm_users/'+ukey(mine.username));
+    const cur=mine&&mine.uid&&await db('GET','vm_users/'+mine.uid);
     if(!cur||isExpired(cur)||rankOf(cur)<3)return notify('Kamu tidak punya izin membuat akun');
     if(!roleChoices(cur).includes(role))return notify('Role itu tidak boleh kamu buat');
-    if(await db('GET','vm_users/'+ukey(uname))!==null)return notify('Username sudah digunakan');
-    const salt=newSalt(),hash=await hashPw(pw,salt);
     const exp=days>0?Date.now()+days*DAY:0;
-    await db('PUT','vm_users/'+ukey(uname),{username:uname,display:uname,salt,hash,role,exp,created:Date.now(),by:cur.username});
+    let nu;
+    try{nu=await signUp(uname,pw,false)}
+    catch(er){return notify(er.code==='EMAIL_EXISTS'?'Username sudah digunakan atau pernah dipakai. Kalau akunnya pernah dihapus, hapus dulu di Firebase Console > Authentication > Users.':authErr(er))}
+    await db('PUT','vm_users/'+nu.uid,{username:uname,display:uname,role,exp,created:Date.now(),by:cur.username});
     $('vmcResult').textContent='Username : '+uname+'\nPassword : '+pw+'\nRole     : '+ROLES[role].label+'\nBerlaku  : '+(exp?days+' hari (s/d '+fmtDate(exp)+')':'PERMANEN');
     $('vmCreateForm').hidden=true;$('vmcResult').hidden=false;$('vmcCopy').hidden=false;
     notify('Akun '+uname+' berhasil dibuat');
@@ -4029,7 +4101,7 @@ async function vmLoadManage(){
   const loading=document.createElement('div');loading.className='vm-hint';loading.textContent='Memuat...';list.appendChild(loading);
   let all;
   try{all=await db('GET','vm_users')||{}}catch(e){loading.textContent=dbErr(e);return}
-  const myRank=rankOf(mine),myKey=ukey(mine.username);
+  const myRank=rankOf(mine),myKey=mine.uid;
   const rows=Object.keys(all).map(k=>Object.assign({_k:k},all[k])).sort((a,b)=>rankOf(b)-rankOf(a)||String(a.username).localeCompare(String(b.username)));
   list.textContent='';
   if(!rows.length){const d=document.createElement('div');d.className='vm-hint';d.textContent='Belum ada akun.';list.appendChild(d);return}
